@@ -1,5 +1,5 @@
 {
-  "version": "1.3.13",
+  "version": "1.3.14",
   "bin_url": "https://github.com/morozilnic/cyberkey/releases/latest/download/CyberKey-app.bin",
-  "notes": "CyberKey v1.3.13; OTA reboot diagnostics test build"
+  "notes": "CyberKey v1.3.14; retained OTA phase, progress, heap, and reset diagnostics"
 }

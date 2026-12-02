@@ -1,4 +1,5 @@
 #include <M5Cardputer.h>
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <WiFi.h>
@@ -31,7 +32,7 @@
 #define NTP_SERVER2 "time.cloudflare.com"
 #define NTP_SERVER3 "pool.ntp.org"
 
-#define FIRMWARE_VERSION "1.3.13"
+#define FIRMWARE_VERSION "1.3.14"
 #define OTA_VERSION_URL  "https://raw.githubusercontent.com/morozilnic/cyberkey/main/version.json"
 static const char* OTA_RELEASE_URL_PREFIX = "https://github.com/morozilnic/cyberkey/releases/";
 
@@ -181,7 +182,106 @@ void sendTOTPKeyboard(uint32_t code);
 void checkForOTAUpdates(bool notify = false);
 void performOTAUpdate();
 
+enum class OtaDiagnosticPhase : uint32_t {
+    UpdateBegin = 1,
+    AwaitingFirstFlashWrite,
+    FirstFlashWrite,
+    Downloading,
+    Verifying,
+    TransferFailed,
+    FinalizeFailed
+};
+
+struct OtaDiagnosticRecord {
+    uint32_t magic;
+    uint32_t schemaVersion;
+    uint32_t phase;
+    uint32_t currentBytes;
+    uint32_t totalBytes;
+    uint32_t freeHeap;
+    uint32_t minFreeHeap;
+    uint32_t largestFreeBlock;
+    uint32_t updaterError;
+    uint32_t checksum;
+};
+
+static constexpr uint32_t OTA_DIAGNOSTIC_MAGIC = 0x43594B4Fu;
+static constexpr uint32_t OTA_DIAGNOSTIC_SCHEMA = 1;
+RTC_NOINIT_ATTR static OtaDiagnosticRecord otaDiagnosticRecord;
+
 static int otaLastLoggedPercent = -1;
+static size_t otaLastLoggedBytes = 0;
+
+static uint32_t otaDiagnosticChecksum(const OtaDiagnosticRecord& record) {
+    return record.magic ^ record.schemaVersion ^ record.phase ^
+           record.currentBytes ^ record.totalBytes ^ record.freeHeap ^
+           record.minFreeHeap ^ record.largestFreeBlock ^
+           record.updaterError ^ 0x9E3779B9u;
+}
+
+static void saveOtaDiagnostic(OtaDiagnosticPhase phase, size_t currentBytes,
+                              size_t totalBytes, uint32_t updaterError) {
+    otaDiagnosticRecord.magic = 0;
+    otaDiagnosticRecord.schemaVersion = OTA_DIAGNOSTIC_SCHEMA;
+    otaDiagnosticRecord.phase = static_cast<uint32_t>(phase);
+    otaDiagnosticRecord.currentBytes = static_cast<uint32_t>(currentBytes);
+    otaDiagnosticRecord.totalBytes = static_cast<uint32_t>(totalBytes);
+    otaDiagnosticRecord.freeHeap =
+        static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    otaDiagnosticRecord.minFreeHeap =
+        static_cast<uint32_t>(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+    otaDiagnosticRecord.largestFreeBlock =
+        static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    otaDiagnosticRecord.updaterError = updaterError;
+    otaDiagnosticRecord.magic = OTA_DIAGNOSTIC_MAGIC;
+    otaDiagnosticRecord.checksum = otaDiagnosticChecksum(otaDiagnosticRecord);
+}
+
+static bool hasValidOtaDiagnostic() {
+    return otaDiagnosticRecord.magic == OTA_DIAGNOSTIC_MAGIC &&
+           otaDiagnosticRecord.schemaVersion == OTA_DIAGNOSTIC_SCHEMA &&
+           otaDiagnosticRecord.checksum ==
+               otaDiagnosticChecksum(otaDiagnosticRecord);
+}
+
+static void clearOtaDiagnostic() {
+    otaDiagnosticRecord.magic = 0;
+    otaDiagnosticRecord.checksum = 0;
+}
+
+static const char* otaDiagnosticPhaseName(uint32_t phase) {
+    switch (static_cast<OtaDiagnosticPhase>(phase)) {
+        case OtaDiagnosticPhase::UpdateBegin: return "update_begin";
+        case OtaDiagnosticPhase::AwaitingFirstFlashWrite:
+            return "waiting_for_first_flash_write";
+        case OtaDiagnosticPhase::FirstFlashWrite:
+            return "first_flash_write";
+        case OtaDiagnosticPhase::Downloading: return "downloading";
+        case OtaDiagnosticPhase::Verifying: return "verifying";
+        case OtaDiagnosticPhase::TransferFailed: return "transfer_failed";
+        case OtaDiagnosticPhase::FinalizeFailed: return "finalize_failed";
+    }
+    return "unknown";
+}
+
+static void logPreviousOtaDiagnostic(esp_reset_reason_t resetReason) {
+    if (!hasValidOtaDiagnostic()) {
+        return;
+    }
+
+    Serial.printf(
+        "OTA: previous attempt reset_reason=%d phase=%s progress=%u/%u "
+        "updater_error=%u heap free=%u min_free=%u largest=%u\n",
+        static_cast<int>(resetReason),
+        otaDiagnosticPhaseName(otaDiagnosticRecord.phase),
+        static_cast<unsigned int>(otaDiagnosticRecord.currentBytes),
+        static_cast<unsigned int>(otaDiagnosticRecord.totalBytes),
+        static_cast<unsigned int>(otaDiagnosticRecord.updaterError),
+        static_cast<unsigned int>(otaDiagnosticRecord.freeHeap),
+        static_cast<unsigned int>(otaDiagnosticRecord.minFreeHeap),
+        static_cast<unsigned int>(otaDiagnosticRecord.largestFreeBlock));
+    clearOtaDiagnostic();
+}
 
 static void logOTAHeap(const char* stage) {
     Serial.printf("OTA: %s heap free=%u min_free=%u largest=%u\n", stage,
@@ -194,14 +294,25 @@ static void otaProgressCallback(size_t current, size_t total) {
     const int percent = total > 0
                             ? static_cast<int>(current * 100 / total)
                             : 0;
-    if (percent > otaLastLoggedPercent) {
+    const OtaDiagnosticPhase phase =
+        current == 0 ? OtaDiagnosticPhase::FirstFlashWrite
+                     : OtaDiagnosticPhase::Downloading;
+    saveOtaDiagnostic(phase, current, total, Update.getError());
+
+    if (percent > otaLastLoggedPercent ||
+        (current > 0 && otaLastLoggedBytes == 0)) {
         otaLastLoggedPercent = percent;
-        Serial.printf("OTA: progress %u/%u bytes (%u%%)\n",
+        Serial.printf("OTA: progress %u/%u bytes (%u%%)%s\n",
                       static_cast<unsigned int>(current),
                       static_cast<unsigned int>(total),
-                      static_cast<unsigned int>(percent));
+                      static_cast<unsigned int>(percent),
+                      current == 0 ? " (first flash write starting)"
+                                   : (otaLastLoggedBytes == 0
+                                          ? " (first flash block written)"
+                                          : ""));
         logOTAHeap("download");
     }
+    otaLastLoggedBytes = current;
 }
 
 void checkForOTAUpdates(bool notify) {
@@ -339,14 +450,19 @@ void performOTAUpdate() {
         return;
     }
 
+    saveOtaDiagnostic(OtaDiagnosticPhase::UpdateBegin, 0,
+                      static_cast<size_t>(contentLength), Update.getError());
     if (!Update.begin(contentLength)) {
         Serial.printf("OTA: Update.begin failed, error %u\n",
                       static_cast<unsigned int>(Update.getError()));
         statusMessage = "Not Enough Space";
         statusMsgUntil = millis() + 3000;
+        clearOtaDiagnostic();
         http.end();
         return;
     }
+    saveOtaDiagnostic(OtaDiagnosticPhase::AwaitingFirstFlashWrite, 0,
+                      static_cast<size_t>(contentLength), Update.getError());
 
     canvas.fillScreen(TFT_BLACK);
     canvas.setTextColor(TFT_CYAN, TFT_BLACK);
@@ -361,10 +477,15 @@ void performOTAUpdate() {
     Serial.printf("OTA: download started, %d bytes expected\n", contentLength);
     logOTAHeap("before download");
     otaLastLoggedPercent = -1;
+    otaLastLoggedBytes = 0;
     Update.onProgress(otaProgressCallback);
     const size_t written = Update.writeStream(*stream);
     const bool transferComplete = written == static_cast<size_t>(contentLength) &&
                                   Update.isFinished() && !Update.hasError();
+    saveOtaDiagnostic(
+        transferComplete ? OtaDiagnosticPhase::Verifying
+                         : OtaDiagnosticPhase::TransferFailed,
+        written, static_cast<size_t>(contentLength), Update.getError());
     Serial.printf("OTA: download returned %u/%d bytes, updater error %u\n",
                   static_cast<unsigned int>(written), contentLength,
                   static_cast<unsigned int>(Update.getError()));
@@ -372,6 +493,7 @@ void performOTAUpdate() {
     if (!transferComplete) {
         const uint8_t updateError = Update.getError();
         Update.abort();
+        clearOtaDiagnostic();
         statusMessage = "OTA incomplete: " + String(updateError);
         statusMsgUntil = millis() + 5000;
         canvas.fillScreen(TFT_BLACK);
@@ -393,6 +515,8 @@ void performOTAUpdate() {
 
     if (!Update.end()) {
         const uint8_t updateError = Update.getError();
+        saveOtaDiagnostic(OtaDiagnosticPhase::FinalizeFailed, written,
+                          static_cast<size_t>(contentLength), updateError);
         Serial.printf("OTA: Update.end failed, error %u\n",
                       static_cast<unsigned int>(updateError));
         statusMessage = "Flash Error: " + String(updateError);
@@ -405,9 +529,11 @@ void performOTAUpdate() {
         canvas.drawString("Error " + String(updateError), 120, 75, 2);
         canvas.pushSprite(0, 0);
         delay(2500);
+        clearOtaDiagnostic();
         return;
     }
 
+    clearOtaDiagnostic();
     canvas.fillScreen(TFT_BLACK);
     canvas.setTextColor(TFT_GREEN, TFT_BLACK);
     canvas.setTextDatum(middle_center);
@@ -1001,7 +1127,7 @@ void setup() {
     M5Cardputer.Display.pushImage((240 - ICON_WIDTH) / 2, 6, ICON_WIDTH, ICON_HEIGHT, icon_rgb565);
     M5Cardputer.Display.setTextColor(TFT_CYAN, TFT_BLACK);
     M5Cardputer.Display.setTextDatum(top_center);
-    M5Cardputer.Display.drawString("CyberKey v1.3.13", 120, 104, 2);
+    M5Cardputer.Display.drawString("CyberKey v1.3.14", 120, 104, 2);
     M5Cardputer.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
     M5Cardputer.Display.drawString("UNOFFICIAL MOD - NOT ORIGINAL", 120, 124, 1);
     M5Cardputer.Display.setTextDatum(top_left);
@@ -1010,6 +1136,7 @@ void setup() {
     // Let USB CDC reconnect after a reset before logging the boot reason.
     Serial.printf("CyberKey v%s boot; reset reason %d\n", FIRMWARE_VERSION,
                   static_cast<int>(resetReason));
+    logPreviousOtaDiagnostic(resetReason);
 
     unsigned long lastCryptoRetry = 0;
     while (!CyberCrypto::isReady()) {
