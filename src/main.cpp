@@ -1,6 +1,8 @@
 #include <M5Cardputer.h>
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_system.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -32,7 +34,7 @@
 #define NTP_SERVER2 "time.cloudflare.com"
 #define NTP_SERVER3 "pool.ntp.org"
 
-#define FIRMWARE_VERSION "1.3.15"
+#define FIRMWARE_VERSION "1.3.16"
 #define OTA_VERSION_URL  "https://raw.githubusercontent.com/morozilnic/cyberkey/main/version.json"
 static const char* OTA_RELEASE_URL_PREFIX = "https://github.com/morozilnic/cyberkey/releases/";
 
@@ -186,6 +188,10 @@ enum class OtaDiagnosticPhase : uint32_t {
     UpdateBegin = 1,
     AwaitingFirstFlashWrite,
     FirstFlashWrite,
+    FlashEraseInProgress,
+    FlashEraseReturned,
+    FlashWriteInProgress,
+    FlashWriteReturned,
     Downloading,
     Verifying,
     TransferFailed,
@@ -202,25 +208,36 @@ struct OtaDiagnosticRecord {
     uint32_t minFreeHeap;
     uint32_t largestFreeBlock;
     uint32_t updaterError;
+    uint32_t flashPartitionAddress;
+    uint32_t flashOffset;
+    uint32_t flashSize;
+    int32_t flashResult;
     uint32_t checksum;
 };
 
 static constexpr uint32_t OTA_DIAGNOSTIC_MAGIC = 0x43594B4Fu;
-static constexpr uint32_t OTA_DIAGNOSTIC_SCHEMA = 1;
+static constexpr uint32_t OTA_DIAGNOSTIC_SCHEMA = 2;
 RTC_NOINIT_ATTR static OtaDiagnosticRecord otaDiagnosticRecord;
 
 static int otaLastLoggedPercent = -1;
 static size_t otaLastLoggedBytes = 0;
+static bool otaFlashInstrumentationActive = false;
+static uint32_t otaTargetPartitionAddress = 0;
 
 static uint32_t otaDiagnosticChecksum(const OtaDiagnosticRecord& record) {
     return record.magic ^ record.schemaVersion ^ record.phase ^
            record.currentBytes ^ record.totalBytes ^ record.freeHeap ^
            record.minFreeHeap ^ record.largestFreeBlock ^
-           record.updaterError ^ 0x9E3779B9u;
+           record.updaterError ^ record.flashPartitionAddress ^
+           record.flashOffset ^ record.flashSize ^
+           static_cast<uint32_t>(record.flashResult) ^ 0x9E3779B9u;
 }
 
 static void saveOtaDiagnostic(OtaDiagnosticPhase phase, size_t currentBytes,
-                              size_t totalBytes, uint32_t updaterError) {
+                              size_t totalBytes, uint32_t updaterError,
+                              uint32_t partitionAddress = 0,
+                              size_t flashOffset = 0, size_t flashSize = 0,
+                              int32_t flashResult = 0) {
     otaDiagnosticRecord.magic = 0;
     otaDiagnosticRecord.schemaVersion = OTA_DIAGNOSTIC_SCHEMA;
     otaDiagnosticRecord.phase = static_cast<uint32_t>(phase);
@@ -233,6 +250,10 @@ static void saveOtaDiagnostic(OtaDiagnosticPhase phase, size_t currentBytes,
     otaDiagnosticRecord.largestFreeBlock =
         static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     otaDiagnosticRecord.updaterError = updaterError;
+    otaDiagnosticRecord.flashPartitionAddress = partitionAddress;
+    otaDiagnosticRecord.flashOffset = static_cast<uint32_t>(flashOffset);
+    otaDiagnosticRecord.flashSize = static_cast<uint32_t>(flashSize);
+    otaDiagnosticRecord.flashResult = flashResult;
     otaDiagnosticRecord.magic = OTA_DIAGNOSTIC_MAGIC;
     otaDiagnosticRecord.checksum = otaDiagnosticChecksum(otaDiagnosticRecord);
 }
@@ -247,6 +268,8 @@ static bool hasValidOtaDiagnostic() {
 static void clearOtaDiagnostic() {
     otaDiagnosticRecord.magic = 0;
     otaDiagnosticRecord.checksum = 0;
+    otaFlashInstrumentationActive = false;
+    otaTargetPartitionAddress = 0;
 }
 
 static const char* otaDiagnosticPhaseName(uint32_t phase) {
@@ -256,6 +279,14 @@ static const char* otaDiagnosticPhaseName(uint32_t phase) {
             return "waiting_for_first_flash_write";
         case OtaDiagnosticPhase::FirstFlashWrite:
             return "first_flash_write";
+        case OtaDiagnosticPhase::FlashEraseInProgress:
+            return "flash_erase_in_progress";
+        case OtaDiagnosticPhase::FlashEraseReturned:
+            return "flash_erase_returned";
+        case OtaDiagnosticPhase::FlashWriteInProgress:
+            return "flash_write_in_progress";
+        case OtaDiagnosticPhase::FlashWriteReturned:
+            return "flash_write_returned";
         case OtaDiagnosticPhase::Downloading: return "downloading";
         case OtaDiagnosticPhase::Verifying: return "verifying";
         case OtaDiagnosticPhase::TransferFailed: return "transfer_failed";
@@ -271,7 +302,8 @@ static void logPreviousOtaDiagnostic(esp_reset_reason_t resetReason) {
 
     Serial.printf(
         "OTA: previous attempt reset_reason=%d phase=%s progress=%u/%u "
-        "updater_error=%u heap free=%u min_free=%u largest=%u\n",
+        "updater_error=%u heap free=%u min_free=%u largest=%u "
+        "partition=0x%08x flash_offset=%u flash_size=%u flash_result=%d\n",
         static_cast<int>(resetReason),
         otaDiagnosticPhaseName(otaDiagnosticRecord.phase),
         static_cast<unsigned int>(otaDiagnosticRecord.currentBytes),
@@ -279,8 +311,89 @@ static void logPreviousOtaDiagnostic(esp_reset_reason_t resetReason) {
         static_cast<unsigned int>(otaDiagnosticRecord.updaterError),
         static_cast<unsigned int>(otaDiagnosticRecord.freeHeap),
         static_cast<unsigned int>(otaDiagnosticRecord.minFreeHeap),
-        static_cast<unsigned int>(otaDiagnosticRecord.largestFreeBlock));
+        static_cast<unsigned int>(otaDiagnosticRecord.largestFreeBlock),
+        static_cast<unsigned int>(otaDiagnosticRecord.flashPartitionAddress),
+        static_cast<unsigned int>(otaDiagnosticRecord.flashOffset),
+        static_cast<unsigned int>(otaDiagnosticRecord.flashSize),
+        static_cast<int>(otaDiagnosticRecord.flashResult));
     clearOtaDiagnostic();
+}
+
+static bool isOtaTargetPartition(const esp_partition_t* partition) {
+    return otaFlashInstrumentationActive && partition != nullptr &&
+           partition->address == otaTargetPartitionAddress;
+}
+
+static void recordOtaFlashOperation(OtaDiagnosticPhase phase,
+                                    const esp_partition_t* partition,
+                                    size_t offset, size_t size,
+                                    esp_err_t result) {
+    if (!isOtaTargetPartition(partition)) {
+        return;
+    }
+
+    const size_t currentBytes = hasValidOtaDiagnostic()
+                                   ? otaDiagnosticRecord.currentBytes
+                                   : 0;
+    const size_t totalBytes = hasValidOtaDiagnostic()
+                                 ? otaDiagnosticRecord.totalBytes
+                                 : 0;
+    saveOtaDiagnostic(phase, currentBytes, totalBytes, Update.getError(),
+                      partition->address, offset, size,
+                      static_cast<int32_t>(result));
+}
+
+// Linker wrappers bracket flash operations without changing updater behavior.
+extern "C" esp_err_t __real_esp_partition_erase_range(
+    const esp_partition_t* partition, size_t offset, size_t size);
+extern "C" esp_err_t __wrap_esp_partition_erase_range(
+    const esp_partition_t* partition, size_t offset, size_t size) {
+    if (isOtaTargetPartition(partition)) {
+        recordOtaFlashOperation(OtaDiagnosticPhase::FlashEraseInProgress,
+                                partition, offset, size, ESP_OK);
+    }
+
+    const esp_err_t result =
+        __real_esp_partition_erase_range(partition, offset, size);
+
+    if (isOtaTargetPartition(partition)) {
+        recordOtaFlashOperation(OtaDiagnosticPhase::FlashEraseReturned,
+                                partition, offset, size, result);
+        if (offset < 16 * 4096 || result != ESP_OK) {
+            Serial.printf("OTA: flash erase offset=%u size=%u result=%d\n",
+                          static_cast<unsigned int>(offset),
+                          static_cast<unsigned int>(size),
+                          static_cast<int>(result));
+        }
+    }
+    return result;
+}
+
+extern "C" esp_err_t __real_esp_partition_write(
+    const esp_partition_t* partition, size_t offset, const void* data,
+    size_t size);
+extern "C" esp_err_t __wrap_esp_partition_write(
+    const esp_partition_t* partition, size_t offset, const void* data,
+    size_t size) {
+    if (isOtaTargetPartition(partition)) {
+        recordOtaFlashOperation(OtaDiagnosticPhase::FlashWriteInProgress,
+                                partition, offset, size, ESP_OK);
+    }
+
+    const esp_err_t result =
+        __real_esp_partition_write(partition, offset, data, size);
+
+    if (isOtaTargetPartition(partition)) {
+        recordOtaFlashOperation(OtaDiagnosticPhase::FlashWriteReturned,
+                                partition, offset, size, result);
+        if (offset < 16 * 4096 || result != ESP_OK) {
+            Serial.printf("OTA: flash write offset=%u size=%u result=%d\n",
+                          static_cast<unsigned int>(offset),
+                          static_cast<unsigned int>(size),
+                          static_cast<int>(result));
+        }
+    }
+    return result;
 }
 
 static void logOTAHeap(const char* stage) {
@@ -297,7 +410,8 @@ static void otaProgressCallback(size_t current, size_t total) {
     const OtaDiagnosticPhase phase =
         current == 0 ? OtaDiagnosticPhase::FirstFlashWrite
                      : OtaDiagnosticPhase::Downloading;
-    saveOtaDiagnostic(phase, current, total, Update.getError());
+    saveOtaDiagnostic(phase, current, total, Update.getError(),
+                      otaTargetPartitionAddress);
 
     if (percent > otaLastLoggedPercent ||
         (current > 0 && otaLastLoggedBytes == 0)) {
@@ -450,8 +564,13 @@ void performOTAUpdate() {
         return;
     }
 
+    const esp_partition_t* otaPartition =
+        esp_ota_get_next_update_partition(nullptr);
+    otaTargetPartitionAddress = otaPartition ? otaPartition->address : 0;
+    otaFlashInstrumentationActive = otaPartition != nullptr;
     saveOtaDiagnostic(OtaDiagnosticPhase::UpdateBegin, 0,
-                      static_cast<size_t>(contentLength), Update.getError());
+                      static_cast<size_t>(contentLength), Update.getError(),
+                      otaTargetPartitionAddress);
     if (!Update.begin(contentLength)) {
         Serial.printf("OTA: Update.begin failed, error %u\n",
                       static_cast<unsigned int>(Update.getError()));
@@ -462,7 +581,8 @@ void performOTAUpdate() {
         return;
     }
     saveOtaDiagnostic(OtaDiagnosticPhase::AwaitingFirstFlashWrite, 0,
-                      static_cast<size_t>(contentLength), Update.getError());
+                      static_cast<size_t>(contentLength), Update.getError(),
+                      otaTargetPartitionAddress);
 
     canvas.fillScreen(TFT_BLACK);
     canvas.setTextColor(TFT_CYAN, TFT_BLACK);
@@ -1127,7 +1247,7 @@ void setup() {
     M5Cardputer.Display.pushImage((240 - ICON_WIDTH) / 2, 6, ICON_WIDTH, ICON_HEIGHT, icon_rgb565);
     M5Cardputer.Display.setTextColor(TFT_CYAN, TFT_BLACK);
     M5Cardputer.Display.setTextDatum(top_center);
-    M5Cardputer.Display.drawString("CyberKey v1.3.15", 120, 104, 2);
+    M5Cardputer.Display.drawString("CyberKey v1.3.16", 120, 104, 2);
     M5Cardputer.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
     M5Cardputer.Display.drawString("UNOFFICIAL MOD - NOT ORIGINAL", 120, 124, 1);
     M5Cardputer.Display.setTextDatum(top_left);

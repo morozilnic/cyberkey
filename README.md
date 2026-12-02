@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-ESP32--S3-blue?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Device-M5Stack%20Cardputer-red?style=flat-square" alt="Device">
   <img src="https://img.shields.io/badge/TOTP-RFC%206238-green?style=flat-square" alt="RFC 6238">
-  <img src="https://img.shields.io/badge/Version-v1.3.15-brightgreen?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v1.3.16-brightgreen?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/License-MIT-purple?style=flat-square" alt="License">
 </p>
 
@@ -156,7 +156,7 @@ pio run -t upload
 
 Pull requests and pushes to `main` build the firmware and attach
 `CyberKey-app.bin` and `CyberKey-complete.bin` to the workflow run as an artifact.
-Pushing a version tag such as `v1.3.15` also creates or updates a GitHub Release
+Pushing a version tag such as `v1.3.16` also creates or updates a GitHub Release
 with both firmware files. Before tagging, make sure the tag version matches
 `FIRMWARE_VERSION` in `src/main.cpp` and the `version` field in `version.json`.
 
