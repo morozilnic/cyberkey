@@ -31,7 +31,7 @@
 #define NTP_SERVER2 "time.cloudflare.com"
 #define NTP_SERVER3 "pool.ntp.org"
 
-#define FIRMWARE_VERSION "1.3.11"
+#define FIRMWARE_VERSION "1.3.12"
 #define OTA_VERSION_URL  "https://raw.githubusercontent.com/morozilnic/cyberkey/main/version.json"
 static const char* OTA_RELEASE_URL_PREFIX = "https://github.com/morozilnic/cyberkey/releases/";
 
@@ -181,7 +181,7 @@ void sendTOTPKeyboard(uint32_t code);
 void checkForOTAUpdates(bool notify = false);
 void performOTAUpdate();
 
-static int otaLastLoggedBucket = -1;
+static int otaLastLoggedPercent = -1;
 
 static void logOTAHeap(const char* stage) {
     Serial.printf("OTA: %s heap free=%u min_free=%u largest=%u\n", stage,
@@ -191,15 +191,15 @@ static void logOTAHeap(const char* stage) {
 }
 
 static void otaProgressCallback(size_t current, size_t total) {
-    const int bucket = total > 0
-                           ? static_cast<int>((current * 100 / total) / 10)
-                           : 0;
-    if (bucket > otaLastLoggedBucket) {
-        otaLastLoggedBucket = bucket;
+    const int percent = total > 0
+                            ? static_cast<int>(current * 100 / total)
+                            : 0;
+    if (percent > otaLastLoggedPercent) {
+        otaLastLoggedPercent = percent;
         Serial.printf("OTA: progress %u/%u bytes (%u%%)\n",
                       static_cast<unsigned int>(current),
                       static_cast<unsigned int>(total),
-                      static_cast<unsigned int>(total > 0 ? current * 100 / total : 0));
+                      static_cast<unsigned int>(percent));
         logOTAHeap("download");
     }
 }
@@ -360,7 +360,7 @@ void performOTAUpdate() {
     WiFiClient* stream = http.getStreamPtr();
     Serial.printf("OTA: download started, %d bytes expected\n", contentLength);
     logOTAHeap("before download");
-    otaLastLoggedBucket = -1;
+    otaLastLoggedPercent = -1;
     Update.onProgress(otaProgressCallback);
     const size_t written = Update.writeStream(*stream);
     const bool transferComplete = written == static_cast<size_t>(contentLength) &&
@@ -975,8 +975,7 @@ static void lockAndReauthenticate() {
 
 void setup() {
     Serial.begin(115200);
-    Serial.printf("CyberKey v%s boot; reset reason %d\n", FIRMWARE_VERSION,
-                  static_cast<int>(esp_reset_reason()));
+    const esp_reset_reason_t resetReason = esp_reset_reason();
     auto cfg = M5.config();
     cfg.internal_spk = true;
     cfg.internal_mic = false;
@@ -1002,11 +1001,15 @@ void setup() {
     M5Cardputer.Display.pushImage((240 - ICON_WIDTH) / 2, 6, ICON_WIDTH, ICON_HEIGHT, icon_rgb565);
     M5Cardputer.Display.setTextColor(TFT_CYAN, TFT_BLACK);
     M5Cardputer.Display.setTextDatum(top_center);
-    M5Cardputer.Display.drawString("CyberKey v1.3.11", 120, 104, 2);
+    M5Cardputer.Display.drawString("CyberKey v1.3.12", 120, 104, 2);
     M5Cardputer.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
     M5Cardputer.Display.drawString("UNOFFICIAL MOD - NOT ORIGINAL", 120, 124, 1);
     M5Cardputer.Display.setTextDatum(top_left);
     delay(1800);
+
+    // Let USB CDC reconnect after a reset before logging the boot reason.
+    Serial.printf("CyberKey v%s boot; reset reason %d\n", FIRMWARE_VERSION,
+                  static_cast<int>(resetReason));
 
     unsigned long lastCryptoRetry = 0;
     while (!CyberCrypto::isReady()) {
