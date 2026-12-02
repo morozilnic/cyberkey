@@ -1,4 +1,5 @@
 #include <M5Cardputer.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -180,6 +181,29 @@ void sendTOTPKeyboard(uint32_t code);
 void checkForOTAUpdates(bool notify = false);
 void performOTAUpdate();
 
+static int otaLastLoggedBucket = -1;
+
+static void logOTAHeap(const char* stage) {
+    Serial.printf("OTA: %s heap free=%u min_free=%u largest=%u\n", stage,
+                  static_cast<unsigned int>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
+                  static_cast<unsigned int>(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT)),
+                  static_cast<unsigned int>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+}
+
+static void otaProgressCallback(size_t current, size_t total) {
+    const int bucket = total > 0
+                           ? static_cast<int>((current * 100 / total) / 10)
+                           : 0;
+    if (bucket > otaLastLoggedBucket) {
+        otaLastLoggedBucket = bucket;
+        Serial.printf("OTA: progress %u/%u bytes (%u%%)\n",
+                      static_cast<unsigned int>(current),
+                      static_cast<unsigned int>(total),
+                      static_cast<unsigned int>(total > 0 ? current * 100 / total : 0));
+        logOTAHeap("download");
+    }
+}
+
 void checkForOTAUpdates(bool notify) {
     if (WiFi.status() != WL_CONNECTED || isAPMode || wifiSleeping) {
         if (notify) {
@@ -335,6 +359,9 @@ void performOTAUpdate() {
 
     WiFiClient* stream = http.getStreamPtr();
     Serial.printf("OTA: download started, %d bytes expected\n", contentLength);
+    logOTAHeap("before download");
+    otaLastLoggedBucket = -1;
+    Update.onProgress(otaProgressCallback);
     const size_t written = Update.writeStream(*stream);
     const bool transferComplete = written == static_cast<size_t>(contentLength) &&
                                   Update.isFinished() && !Update.hasError();
