@@ -34,7 +34,7 @@
 #define NTP_SERVER2 "time.cloudflare.com"
 #define NTP_SERVER3 "pool.ntp.org"
 
-#define FIRMWARE_VERSION "1.3.17"
+#define FIRMWARE_VERSION "1.3.18"
 #define OTA_VERSION_URL  "https://raw.githubusercontent.com/morozilnic/cyberkey/main/version.json"
 static const char* OTA_RELEASE_URL_PREFIX = "https://github.com/morozilnic/cyberkey/releases/";
 
@@ -217,6 +217,8 @@ struct OtaDiagnosticRecord {
 
 static constexpr uint32_t OTA_DIAGNOSTIC_MAGIC = 0x43594B4Fu;
 static constexpr uint32_t OTA_DIAGNOSTIC_SCHEMA = 2;
+static constexpr size_t OTA_FLASH_SECTOR_SIZE = 4096;
+static constexpr size_t OTA_FLASH_BLOCK_SIZE = 16 * OTA_FLASH_SECTOR_SIZE;
 RTC_NOINIT_ATTR static OtaDiagnosticRecord otaDiagnosticRecord;
 
 static int otaLastLoggedPercent = -1;
@@ -348,6 +350,34 @@ extern "C" esp_err_t __real_esp_partition_erase_range(
     const esp_partition_t* partition, size_t offset, size_t size);
 extern "C" esp_err_t __wrap_esp_partition_erase_range(
     const esp_partition_t* partition, size_t offset, size_t size) {
+    if (isOtaTargetPartition(partition) && offset == 0 &&
+        size == OTA_FLASH_BLOCK_SIZE) {
+        Serial.println("OTA: splitting first 64 KiB erase into 4 KiB sectors");
+        for (size_t sectorOffset = 0; sectorOffset < size;
+             sectorOffset += OTA_FLASH_SECTOR_SIZE) {
+            const size_t currentOffset = offset + sectorOffset;
+            recordOtaFlashOperation(
+                OtaDiagnosticPhase::FlashEraseInProgress, partition,
+                currentOffset, OTA_FLASH_SECTOR_SIZE, ESP_OK);
+            const esp_err_t sectorResult = __real_esp_partition_erase_range(
+                partition, currentOffset, OTA_FLASH_SECTOR_SIZE);
+            recordOtaFlashOperation(
+                OtaDiagnosticPhase::FlashEraseReturned, partition,
+                currentOffset, OTA_FLASH_SECTOR_SIZE, sectorResult);
+            if (currentOffset < OTA_FLASH_BLOCK_SIZE ||
+                sectorResult != ESP_OK) {
+                Serial.printf("OTA: flash erase offset=%u size=%u result=%d\n",
+                              static_cast<unsigned int>(currentOffset),
+                              static_cast<unsigned int>(OTA_FLASH_SECTOR_SIZE),
+                              static_cast<int>(sectorResult));
+            }
+            if (sectorResult != ESP_OK) {
+                return sectorResult;
+            }
+        }
+        return ESP_OK;
+    }
+
     if (isOtaTargetPartition(partition)) {
         recordOtaFlashOperation(OtaDiagnosticPhase::FlashEraseInProgress,
                                 partition, offset, size, ESP_OK);
@@ -359,7 +389,7 @@ extern "C" esp_err_t __wrap_esp_partition_erase_range(
     if (isOtaTargetPartition(partition)) {
         recordOtaFlashOperation(OtaDiagnosticPhase::FlashEraseReturned,
                                 partition, offset, size, result);
-        if (offset < 16 * 4096 || result != ESP_OK) {
+        if (offset < OTA_FLASH_BLOCK_SIZE || result != ESP_OK) {
             Serial.printf("OTA: flash erase offset=%u size=%u result=%d\n",
                           static_cast<unsigned int>(offset),
                           static_cast<unsigned int>(size),
@@ -1247,7 +1277,7 @@ void setup() {
     M5Cardputer.Display.pushImage((240 - ICON_WIDTH) / 2, 6, ICON_WIDTH, ICON_HEIGHT, icon_rgb565);
     M5Cardputer.Display.setTextColor(TFT_CYAN, TFT_BLACK);
     M5Cardputer.Display.setTextDatum(top_center);
-    M5Cardputer.Display.drawString("CyberKey v1.3.17", 120, 104, 2);
+    M5Cardputer.Display.drawString("CyberKey v1.3.18", 120, 104, 2);
     M5Cardputer.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
     M5Cardputer.Display.drawString("UNOFFICIAL MOD - NOT ORIGINAL", 120, 124, 1);
     M5Cardputer.Display.setTextDatum(top_left);
