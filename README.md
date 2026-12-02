@@ -152,6 +152,14 @@ esptool.py --chip esp32s3 merge_bin -o CyberKey-complete.bin --flash_mode keep -
 pio run -t upload
 ```
 
+### GitHub Actions
+
+Pull requests and pushes to `main` build the firmware and attach
+`CyberKey-app.bin` and `CyberKey-complete.bin` to the workflow run as an artifact.
+Pushing a version tag such as `v1.3.11` also creates or updates a GitHub Release
+with both firmware files. Before tagging, make sure the tag version matches
+`FIRMWARE_VERSION` in `src/main.cpp` and the `version` field in `version.json`.
+
 ---
 
 ## 🔒 Security Architecture

@@ -1,0 +1,110 @@
+name: Firmware
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build tools
+        run: python -m pip install platformio==6.2.0 esptool==4.5.1
+
+      - name: Validate release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+
+          with open("src/main.cpp", encoding="utf-8") as source_file:
+              source = source_file.read()
+          match = re.search(r'^#define FIRMWARE_VERSION "([^"]+)"$', source, re.MULTILINE)
+          if match is None:
+              raise SystemExit("FIRMWARE_VERSION was not found in src/main.cpp")
+
+          with open("version.json", encoding="utf-8") as manifest_file:
+              manifest_version = json.load(manifest_file)["version"]
+
+          tag_version = os.environ["RELEASE_TAG"]
+          expected_tag = f"v{match.group(1)}"
+          if tag_version != expected_tag or manifest_version != match.group(1):
+              raise SystemExit(
+                  f"Release tag ({tag_version}), source ({match.group(1)}), "
+                  f"and version.json ({manifest_version}) must match"
+              )
+          PY
+
+      - name: Build firmware
+        run: pio run -e m5stack-cardputer
+
+      - name: Package firmware images
+        run: |
+          cp .pio/build/m5stack-cardputer/firmware.bin CyberKey-app.bin
+          python -m esptool --chip esp32s3 merge_bin \
+            -o CyberKey-complete.bin \
+            --flash_mode keep \
+            --flash_size 8MB \
+            0x0000 .pio/build/m5stack-cardputer/bootloader.bin \
+            0x8000 .pio/build/m5stack-cardputer/partitions.bin \
+            0x10000 .pio/build/m5stack-cardputer/firmware.bin
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CyberKey-firmware
+          path: |
+            CyberKey-app.bin
+            CyberKey-complete.bin
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CyberKey-firmware
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: CyberKey ${{ github.ref_name }}
+          files: |
+            release-assets/CyberKey-app.bin
+            release-assets/CyberKey-complete.bin
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
